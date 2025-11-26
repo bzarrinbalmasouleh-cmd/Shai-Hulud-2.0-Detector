@@ -227,7 +227,8 @@ export function parseYarnLock(filePath: string): Map<string, string> | null {
 
 export function scanPackageJson(
   filePath: string,
-  isDirect: boolean = true
+  isDirect: boolean = true,
+  aggressiveMode: boolean = false
 ): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
   const safeMatches: SafeMatch[] = [];
@@ -253,8 +254,12 @@ export function scanPackageJson(
       let isCompromised = false;
       const cleanVersion = (version || '').trim();
       
+      // If aggressive mode is enabled, flag ANY version of the package
+      if (aggressiveMode) {
+        isCompromised = true;
+      }
       // If database says all versions are affected
-      if (affectedPkg.affectedVersions.includes('*')) {
+      else if (affectedPkg.affectedVersions.includes('*')) {
         isCompromised = true;
       } 
       // If package.json has exact version that matches
@@ -302,7 +307,10 @@ export function scanPackageJson(
   return { results, safeMatches };
 }
 
-export function scanPackageLock(filePath: string): { results: ScanResult[]; safeMatches: SafeMatch[] } {
+export function scanPackageLock(
+  filePath: string,
+  aggressiveMode: boolean = false
+): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
   const safeMatches: SafeMatch[] = [];
   const lock = parsePackageLock(filePath);
@@ -320,7 +328,7 @@ export function scanPackageLock(filePath: string): { results: ScanResult[]; safe
         
         if (affectedPkg) {
           const version = entry.version || 'unknown';
-          if (isVersionAffected(affectedPkg, version)) {
+          if (aggressiveMode || isVersionAffected(affectedPkg, version)) {
             results.push({
               package: name,
               version: version,
@@ -350,7 +358,7 @@ export function scanPackageLock(filePath: string): { results: ScanResult[]; safe
         const affectedPkg = getAffectedPackage(name);
         if (affectedPkg) {
           const version = entry.version || 'unknown';
-          if (isVersionAffected(affectedPkg, version)) {
+          if (aggressiveMode || isVersionAffected(affectedPkg, version)) {
             results.push({
               package: name,
               version: version,
@@ -378,7 +386,10 @@ export function scanPackageLock(filePath: string): { results: ScanResult[]; safe
   return { results, safeMatches };
 }
 
-export function scanYarnLock(filePath: string): { results: ScanResult[]; safeMatches: SafeMatch[] } {
+export function scanYarnLock(
+  filePath: string,
+  aggressiveMode: boolean = false
+): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
   const safeMatches: SafeMatch[] = [];
   const packages = parseYarnLock(filePath);
@@ -388,7 +399,7 @@ export function scanYarnLock(filePath: string): { results: ScanResult[]; safeMat
   for (const [name, version] of packages.entries()) {
     const affectedPkg = getAffectedPackage(name);
     if (affectedPkg) {
-      if (isVersionAffected(affectedPkg, version)) {
+      if (aggressiveMode || isVersionAffected(affectedPkg, version)) {
         results.push({
           package: name,
           version,
@@ -984,7 +995,8 @@ export function checkSuspiciousBranches(directory: string): SecurityFinding[] {
 
 export function runScan(
   directory: string,
-  scanLockfiles: boolean = true
+  scanLockfiles: boolean = true,
+  aggressiveMode: boolean = false
 ): ScanSummary {
   const startTime = Date.now();
   const allResults: ScanResult[] = [];
@@ -999,7 +1011,7 @@ export function runScan(
   const packageJsonFiles = findPackageJsonFiles(directory);
   for (const file of packageJsonFiles) {
     scannedFiles.push(file);
-    const { results, safeMatches } = scanPackageJson(file, true);
+    const { results, safeMatches } = scanPackageJson(file, true, aggressiveMode);
     for (const result of results) {
       const key = `${result.package}@${result.version}`;
       if (!seenPackages.has(key)) {
@@ -1028,6 +1040,12 @@ export function runScan(
     // Check for packages from affected namespaces
     const namespaceFindings = checkAffectedNamespaces(file);
     for (const finding of namespaceFindings) {
+      // In aggressive mode, upgrade namespace warnings to HIGH severity
+      if (aggressiveMode && finding.severity === 'low') {
+        finding.severity = 'high';
+        finding.title = `[AGGRESSIVE] ${finding.title}`;
+      }
+      
       const key = `${finding.type}:${finding.location}:${finding.title}`;
       if (!seenFindings.has(key)) {
         seenFindings.add(key);
@@ -1046,11 +1064,11 @@ export function runScan(
       let safeMatches: SafeMatch[] = [];
       
       if (file.endsWith('package-lock.json') || file.endsWith('npm-shrinkwrap.json')) {
-        const scan = scanPackageLock(file);
+        const scan = scanPackageLock(file, aggressiveMode);
         results = scan.results;
         safeMatches = scan.safeMatches;
       } else if (file.endsWith('yarn.lock')) {
-        const scan = scanYarnLock(file);
+        const scan = scanYarnLock(file, aggressiveMode);
         results = scan.results;
         safeMatches = scan.safeMatches;
       }

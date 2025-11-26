@@ -26,6 +26,10 @@ inputs:
     description: 'Scan node_modules directory for installed packages'
     required: false
     default: 'false'
+  aggressive-mode:
+    description: 'Enable aggressive detection mode (flags any version of compromised packages and increases sensitivity)'
+    required: false
+    default: 'false'
   output-format:
     description: 'Output format: text, json, or sarif'
     required: false

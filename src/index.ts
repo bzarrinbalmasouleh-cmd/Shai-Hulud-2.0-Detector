@@ -33,6 +33,7 @@ function getInputs(): ActionInputs {
     failOnAny: core.getBooleanInput('fail-on-any'),
     scanLockfiles: core.getBooleanInput('scan-lockfiles'),
     scanNodeModules: core.getBooleanInput('scan-node-modules'),
+    aggressiveMode: core.getBooleanInput('aggressive-mode'),
     outputFormat: core.getInput('output-format') as 'text' | 'json' | 'sarif',
     workingDirectory: core.getInput('working-directory') || process.cwd(),
   };
@@ -64,7 +65,10 @@ async function run(): Promise<void> {
 
     // Run the scan
     core.info('Starting scan...');
-    const summary = runScan(workDir, inputs.scanLockfiles);
+    if (inputs.aggressiveMode) {
+      core.info('⚠️ AGGRESSIVE MODE ENABLED: All versions of compromised packages will be flagged');
+    }
+    const summary = runScan(workDir, inputs.scanLockfiles, inputs.aggressiveMode);
 
     // Output results based on format
     switch (inputs.outputFormat) {

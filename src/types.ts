@@ -134,6 +134,7 @@ export interface ActionInputs {
   failOnAny: boolean;
   scanLockfiles: boolean;
   scanNodeModules: boolean;
+  aggressiveMode: boolean;
   outputFormat: 'text' | 'json' | 'sarif';
   workingDirectory: string;
 }
