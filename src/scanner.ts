@@ -2,9 +2,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   MasterPackages,
+  PackageEntry,
   PackageJson,
   PackageLock,
   ScanResult,
+  SafeMatch,
   ScanSummary,
   SarifResult,
   SecurityFinding,
@@ -142,19 +144,31 @@ function isDetectorSourceCode(content: string): boolean {
 
 const masterPackages: MasterPackages = masterPackagesData as MasterPackages;
 
-// Create a Set for O(1) lookup
-const affectedPackageNames = new Set(
-  masterPackages.packages.map((p) => p.name)
-);
+// Create a Map for O(1) lookup
+const affectedPackagesMap = new Map<string, PackageEntry>();
+masterPackages.packages.forEach((p) => affectedPackagesMap.set(p.name, p));
+
+export function getAffectedPackage(packageName: string): PackageEntry | undefined {
+  return affectedPackagesMap.get(packageName);
+}
+
+export function isVersionAffected(pkg: PackageEntry, version: string): boolean {
+  if (pkg.affectedVersions.includes('*')) return true;
+  
+  // Simple exact match check
+  // We strip any leading characters like =, v, etc from both sides just in case
+  const cleanVersion = version.replace(/^[=v\s]+/, '');
+  return pkg.affectedVersions.some(v => v.replace(/^[=v\s]+/, '') === cleanVersion);
+}
 
 export function isAffected(packageName: string): boolean {
-  return affectedPackageNames.has(packageName);
+  return affectedPackagesMap.has(packageName);
 }
 
 export function getPackageSeverity(
   packageName: string
 ): 'critical' | 'high' | 'medium' | 'low' {
-  const pkg = masterPackages.packages.find((p) => p.name === packageName);
+  const pkg = affectedPackagesMap.get(packageName);
   return pkg?.severity || 'critical';
 }
 
@@ -214,11 +228,12 @@ export function parseYarnLock(filePath: string): Map<string, string> | null {
 export function scanPackageJson(
   filePath: string,
   isDirect: boolean = true
-): ScanResult[] {
+): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
+  const safeMatches: SafeMatch[] = [];
   const pkg = parsePackageJson(filePath);
 
-  if (!pkg) return results;
+  if (!pkg) return { results, safeMatches };
 
   const allDeps = {
     ...pkg.dependencies,
@@ -228,25 +243,71 @@ export function scanPackageJson(
   };
 
   for (const [name, version] of Object.entries(allDeps)) {
-    if (isAffected(name)) {
-      results.push({
-        package: name,
-        version: version || 'unknown',
-        severity: getPackageSeverity(name),
-        isDirect,
-        location: filePath,
-      });
+    const affectedPkg = getAffectedPackage(name);
+    if (affectedPkg) {
+      // For package.json, we have ranges (e.g. ^1.0.0).
+      // Without semver, we can't be sure if it resolves to a compromised version.
+      // However, if the database has specific versions, we should try to check.
+      // If the version string is exact (no ^, ~, etc), we can check directly.
+      
+      let isCompromised = false;
+      const cleanVersion = (version || '').trim();
+      
+      // If database says all versions are affected
+      if (affectedPkg.affectedVersions.includes('*')) {
+        isCompromised = true;
+      } 
+      // If package.json has exact version that matches
+      else if (/^\d/.test(cleanVersion) && isVersionAffected(affectedPkg, cleanVersion)) {
+        isCompromised = true;
+      }
+      // If we can't be sure (range vs specific version), we flag it but maybe with a note?
+      // For safety in this detector, we should probably flag it if the name matches
+      // and let the user verify, OR only flag if we are sure.
+      // The original behavior was "flag if name matches".
+      // The new requirement is "check for versions".
+      // If we have specific versions in DB, we should probably ONLY flag if we match or overlap.
+      // Since we can't check overlap easily without semver, we'll assume "Potential" if range.
+      else {
+        // Fallback: if we can't verify version, we still report it but maybe we should check
+        // if the user wants strict version checking.
+        // For now, let's assume if it's a range, it MIGHT be affected.
+        // But if it's an exact version that is NOT in the list, we should skip it.
+        if (/^\d/.test(cleanVersion) && !isVersionAffected(affectedPkg, cleanVersion)) {
+          isCompromised = false;
+        } else {
+          // Range or unknown format - assume unsafe
+          isCompromised = true;
+        }
+      }
+
+      if (isCompromised) {
+        results.push({
+          package: name,
+          version: version || 'unknown',
+          severity: getPackageSeverity(name),
+          isDirect,
+          location: filePath,
+        });
+      } else {
+        safeMatches.push({
+          package: name,
+          version: version || 'unknown',
+          location: filePath,
+        });
+      }
     }
   }
 
-  return results;
+  return { results, safeMatches };
 }
 
-export function scanPackageLock(filePath: string): ScanResult[] {
+export function scanPackageLock(filePath: string): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
+  const safeMatches: SafeMatch[] = [];
   const lock = parsePackageLock(filePath);
 
-  if (!lock) return results;
+  if (!lock) return { results, safeMatches };
 
   // Scan v2/v3 lockfile format (packages object)
   if (lock.packages) {
@@ -255,14 +316,25 @@ export function scanPackageLock(filePath: string): ScanResult[] {
       const match = pkgPath.match(/node_modules\/(.+)$/);
       if (match) {
         const name = match[1];
-        if (isAffected(name)) {
-          results.push({
-            package: name,
-            version: entry.version || 'unknown',
-            severity: getPackageSeverity(name),
-            isDirect: !pkgPath.includes('node_modules/node_modules'),
-            location: filePath,
-          });
+        const affectedPkg = getAffectedPackage(name);
+        
+        if (affectedPkg) {
+          const version = entry.version || 'unknown';
+          if (isVersionAffected(affectedPkg, version)) {
+            results.push({
+              package: name,
+              version: version,
+              severity: getPackageSeverity(name),
+              isDirect: !pkgPath.includes('node_modules/node_modules'),
+              location: filePath,
+            });
+          } else {
+            safeMatches.push({
+              package: name,
+              version: version,
+              location: filePath,
+            });
+          }
         }
       }
     }
@@ -275,14 +347,24 @@ export function scanPackageLock(filePath: string): ScanResult[] {
       isDirect: boolean
     ) => {
       for (const [name, entry] of Object.entries(deps)) {
-        if (isAffected(name)) {
-          results.push({
-            package: name,
-            version: entry.version || 'unknown',
-            severity: getPackageSeverity(name),
-            isDirect,
-            location: filePath,
-          });
+        const affectedPkg = getAffectedPackage(name);
+        if (affectedPkg) {
+          const version = entry.version || 'unknown';
+          if (isVersionAffected(affectedPkg, version)) {
+            results.push({
+              package: name,
+              version: version,
+              severity: getPackageSeverity(name),
+              isDirect,
+              location: filePath,
+            });
+          } else {
+            safeMatches.push({
+              package: name,
+              version: version,
+              location: filePath,
+            });
+          }
         }
         // Recursively scan nested dependencies
         if (entry.dependencies) {
@@ -293,28 +375,38 @@ export function scanPackageLock(filePath: string): ScanResult[] {
     scanDependencies(lock.dependencies, true);
   }
 
-  return results;
+  return { results, safeMatches };
 }
 
-export function scanYarnLock(filePath: string): ScanResult[] {
+export function scanYarnLock(filePath: string): { results: ScanResult[]; safeMatches: SafeMatch[] } {
   const results: ScanResult[] = [];
+  const safeMatches: SafeMatch[] = [];
   const packages = parseYarnLock(filePath);
 
-  if (!packages) return results;
+  if (!packages) return { results, safeMatches };
 
   for (const [name, version] of packages.entries()) {
-    if (isAffected(name)) {
-      results.push({
-        package: name,
-        version,
-        severity: getPackageSeverity(name),
-        isDirect: false, // yarn.lock doesn't indicate direct vs transitive
-        location: filePath,
-      });
+    const affectedPkg = getAffectedPackage(name);
+    if (affectedPkg) {
+      if (isVersionAffected(affectedPkg, version)) {
+        results.push({
+          package: name,
+          version,
+          severity: getPackageSeverity(name),
+          isDirect: false, // yarn.lock doesn't indicate direct vs transitive
+          location: filePath,
+        });
+      } else {
+        safeMatches.push({
+          package: name,
+          version,
+          location: filePath,
+        });
+      }
     }
   }
 
-  return results;
+  return { results, safeMatches };
 }
 
 export function findLockfiles(directory: string): string[] {
@@ -896,21 +988,30 @@ export function runScan(
 ): ScanSummary {
   const startTime = Date.now();
   const allResults: ScanResult[] = [];
+  const allSafeMatches: SafeMatch[] = [];
   const allSecurityFindings: SecurityFinding[] = [];
   const scannedFiles: string[] = [];
   const seenPackages = new Set<string>();
+  const seenSafeMatches = new Set<string>();
   const seenFindings = new Set<string>();
 
   // Scan package.json files
   const packageJsonFiles = findPackageJsonFiles(directory);
   for (const file of packageJsonFiles) {
     scannedFiles.push(file);
-    const results = scanPackageJson(file, true);
+    const { results, safeMatches } = scanPackageJson(file, true);
     for (const result of results) {
       const key = `${result.package}@${result.version}`;
       if (!seenPackages.has(key)) {
         seenPackages.add(key);
         allResults.push(result);
+      }
+    }
+    for (const match of safeMatches) {
+      const key = `${match.package}@${match.version}`;
+      if (!seenSafeMatches.has(key)) {
+        seenSafeMatches.add(key);
+        allSafeMatches.push(match);
       }
     }
 
@@ -942,10 +1043,16 @@ export function runScan(
       scannedFiles.push(file);
 
       let results: ScanResult[] = [];
+      let safeMatches: SafeMatch[] = [];
+      
       if (file.endsWith('package-lock.json') || file.endsWith('npm-shrinkwrap.json')) {
-        results = scanPackageLock(file);
+        const scan = scanPackageLock(file);
+        results = scan.results;
+        safeMatches = scan.safeMatches;
       } else if (file.endsWith('yarn.lock')) {
-        results = scanYarnLock(file);
+        const scan = scanYarnLock(file);
+        results = scan.results;
+        safeMatches = scan.safeMatches;
       }
       // TODO: Add pnpm-lock.yaml support
 
@@ -954,6 +1061,13 @@ export function runScan(
         if (!seenPackages.has(key)) {
           seenPackages.add(key);
           allResults.push(result);
+        }
+      }
+      for (const match of safeMatches) {
+        const key = `${match.package}@${match.version}`;
+        if (!seenSafeMatches.has(key)) {
+          seenSafeMatches.add(key);
+          allSafeMatches.push(match);
         }
       }
     }
@@ -1029,6 +1143,7 @@ export function runScan(
     affectedCount: allResults.length,
     cleanCount: seenPackages.size - allResults.length,
     results: allResults,
+    safeMatches: allSafeMatches,
     securityFindings: allSecurityFindings,
     scannedFiles,
     scanTime: Date.now() - startTime,
@@ -1188,10 +1303,7 @@ export function formatTextReport(summary: ScanSummary): string {
   lines.push('='.repeat(70));
   lines.push('');
 
-  if (!hasIssues) {
-    lines.push('  STATUS: CLEAN');
-    lines.push('  No compromised packages or security issues detected.');
-  } else {
+  if (hasIssues) {
     const statusParts = [];
     if (summary.affectedCount > 0) {
       statusParts.push(`${summary.affectedCount} compromised package(s)`);
@@ -1199,7 +1311,13 @@ export function formatTextReport(summary: ScanSummary): string {
     if (summary.securityFindings.length > 0) {
       statusParts.push(`${summary.securityFindings.length} security finding(s)`);
     }
-    lines.push(`  STATUS: AFFECTED - ${statusParts.join(', ')}`);
+    lines.push(`  STATUS: 🔴 AFFECTED - ${statusParts.join(', ')}`);
+  } else if (summary.safeMatches && summary.safeMatches.length > 0) {
+    lines.push('  STATUS: 🌕 PARTIAL CLEAN');
+    lines.push('  No compromised packages detected, but some packages matched known compromised names (safe versions).');
+  } else {
+    lines.push('  STATUS: 🟢 CLEAN');
+    lines.push('  No compromised packages or security issues detected.');
   }
 
   // Compromised packages section
@@ -1215,6 +1333,19 @@ export function formatTextReport(summary: ScanSummary): string {
       const direct = result.isDirect ? '(direct)' : '(transitive)';
       lines.push(`  ${badge} ${result.package}@${result.version} ${direct}`);
       lines.push(`         Location: ${result.location}`);
+    }
+  }
+
+  // Safe matches section (packages that matched name but not version)
+  if (summary.safeMatches && summary.safeMatches.length > 0) {
+    lines.push('');
+    lines.push('-'.repeat(70));
+    lines.push('  ⚠️ MATCHING PACKAGES (SAFE VERSIONS):');
+    lines.push('-'.repeat(70));
+
+    for (const match of summary.safeMatches) {
+      lines.push(`  [SAFE VERSION] ${match.package}@${match.version}`);
+      lines.push(`         Location: ${match.location}`);
     }
   }
 

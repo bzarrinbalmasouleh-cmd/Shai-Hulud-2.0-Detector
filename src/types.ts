@@ -38,6 +38,12 @@ export interface ScanResult {
   location: string;
 }
 
+export interface SafeMatch {
+  package: string;
+  version: string;
+  location: string;
+}
+
 // Types for advanced security checks
 export type SecurityFindingType =
   | 'compromised-package'
@@ -72,6 +78,7 @@ export interface ScanSummary {
   affectedCount: number;
   cleanCount: number;
   results: ScanResult[];
+  safeMatches: SafeMatch[];
   securityFindings: SecurityFinding[];
   scannedFiles: string[];
   scanTime: number;

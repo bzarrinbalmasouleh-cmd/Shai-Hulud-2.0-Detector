@@ -90,12 +90,12 @@ async function run(): Promise<void> {
 
     // Set outputs
     const hasIssues = summary.affectedCount > 0 || summary.securityFindings.length > 0;
-    core.setOutput('affected-count', summary.affectedCount.toString());
-    core.setOutput('security-findings-count', summary.securityFindings.length.toString());
-    core.setOutput('scan-time', summary.scanTime.toString());
-    core.setOutput('status', hasIssues ? 'affected' : 'clean');
-    core.setOutput('results', JSON.stringify(summary.results));
-    core.setOutput('security-findings', JSON.stringify(summary.securityFindings));
+    // core.setOutput('affected-count', summary.affectedCount.toString());
+    // core.setOutput('security-findings-count', summary.securityFindings.length.toString());
+    // core.setOutput('scan-time', summary.scanTime.toString());
+    // core.setOutput('status', hasIssues ? 'affected' : 'clean');
+    // core.setOutput('results', JSON.stringify(summary.results));
+    // core.setOutput('security-findings', JSON.stringify(summary.securityFindings));
 
     // Create annotations for affected packages
     if (summary.affectedCount > 0) {
@@ -205,11 +205,17 @@ async function run(): Promise<void> {
 async function createJobSummary(summary: ScanSummary): Promise<void> {
   const lines: string[] = [];
   const hasIssues = summary.affectedCount > 0 || summary.securityFindings.length > 0;
+  let status = 'CLEAN';
+  if (hasIssues) {
+    status = 'AFFECTED';
+  } else if (summary.safeMatches && summary.safeMatches.length > 0) {
+    status = 'PARTIAL CLEAN';
+  }
 
   lines.push('# Shai-Hulud 2.0 Supply Chain Attack Scan Results');
   lines.push('');
   lines.push(
-    `> **Status:** ${hasIssues ? 'AFFECTED' : 'CLEAN'}`
+    `> **Status:** ${status}`
   );
   lines.push('');
 
